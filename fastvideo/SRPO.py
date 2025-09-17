@@ -29,7 +29,7 @@ from fastvideo.utils.parallel_states import (
     nccl_info,
 )
 import random
-from fastvideo.utils.communications_flux import sp_parallel_dataloader_wrapper
+from fastvideo.utils.communications import sp_parallel_dataloader_wrapper
 from torch.utils.data import DataLoader
 import torch
 torch.autograd.set_detect_anomaly(True)
@@ -41,7 +41,7 @@ from tqdm.auto import tqdm
 from fastvideo.utils.fsdp_util import get_dit_fsdp_kwargs, apply_fsdp_checkpointing
 from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version
-from fastvideo.dataset.latent_flux_rl_datasets import LatentDataset, latent_collate_function
+from fastvideo.dataset.latent_qwenimage_rl_datasets import LatentDataset, latent_collate_function
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from fastvideo.utils.checkpoint import (
     save_checkpoint,
@@ -57,8 +57,12 @@ import time
 from collections import deque
 import torch.distributed as dist
 from torch.nn import functional as F
-from diffusers import FluxTransformer2DModel, AutoencoderKL
-
+from diffusers import QwenImageTransformer2DModel, AutoencoderKL
+from safetensors import safe_open
+import bitsandbytes as bnb
+from fastvideo.utils.fsdp_util_qwenimage import fsdp_wrapper, FSDPConfig
+from contextlib import contextmanager
+import math
 
 # Some AI-Look magic word 
 # `Painting' is most powerful word to elimate the oily texture and drop style ability. We combine it with other word to get more stable result.
@@ -88,6 +92,91 @@ def get_random_realism_adjective(index = 0):
     ]
     return   realism_adjectives[index%len(realism_adjectives)]
 
+def load_state_dict(file_path, torch_dtype=torch.bfloat16, device="cpu"):
+    if file_path.endswith(".safetensors"):
+        return load_state_dict_from_safetensors(file_path, torch_dtype=torch_dtype, device=device)
+    else:
+        return load_state_dict_from_bin(file_path, torch_dtype=torch.bfloat16, device=device)
+
+def load_state_dict_from_safetensors(file_path, torch_dtype=torch.bfloat16, device="cpu"):
+    state_dict = {}
+    with safe_open(file_path, framework="pt", device=str(device)) as f:
+        for k in f.keys():
+            state_dict[k] = f.get_tensor(k)
+            if torch_dtype is not None:
+                state_dict[k] = state_dict[k].to(torch_dtype)
+    return state_dict
+
+
+def load_state_dict_from_bin(file_path, torch_dtype=None, device="cpu"):
+    state_dict = torch.load(file_path, map_location=device, weights_only=True)
+    if torch_dtype is not None:
+        for i in state_dict:
+            if isinstance(state_dict[i], torch.Tensor):
+                state_dict[i] = state_dict[i].to(torch_dtype)
+    return state_dict
+
+class FSDP_EMA:
+    def __init__(self, model, decay, rank):
+        self.decay = decay
+        self.rank = rank
+        self.ema_state_dict_rank0 = {}
+        options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        state_dict = get_model_state_dict(model, options=options)
+
+        if self.rank == 0:
+            self.ema_state_dict_rank0 = {k: v.clone() for k, v in state_dict.items()}
+            main_print("--> Modern EMA handler initialized on rank 0.")
+
+    def update(self, model):
+        options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        model_state_dict = get_model_state_dict(model, options=options)
+
+        if self.rank == 0:
+            for key in self.ema_state_dict_rank0:
+                if key in model_state_dict:
+                    self.ema_state_dict_rank0[key].copy_(
+                        self.decay * self.ema_state_dict_rank0[key] + (1 - self.decay) * model_state_dict[key]
+                    )
+
+    @contextmanager
+    def use_ema_weights(self, model):
+        backup_options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        backup_state_dict_rank0 = get_model_state_dict(model, options=backup_options)
+
+        load_options = StateDictOptions(full_state_dict=True, broadcast_from_rank0=True)
+        set_model_state_dict(
+            model,
+            model_state_dict=self.ema_state_dict_rank0, 
+            options=load_options
+        )
+        
+        try:
+            yield
+        finally:
+            restore_options = StateDictOptions(full_state_dict=True, broadcast_from_rank0=True)
+            set_model_state_dict(
+                model,
+                model_state_dict=backup_state_dict_rank0, 
+                options=restore_options
+            )
+
+def save_ema_checkpoint(ema_handler, rank, output_dir, step, epoch, config_dict):
+    if rank == 0 and ema_handler is not None:
+        ema_checkpoint_path = os.path.join(output_dir, f"checkpoint-ema-{step}-{epoch}")
+        os.makedirs(ema_checkpoint_path, exist_ok=True)
+        weight_path = os.path.join(ema_checkpoint_path ,
+                                   "diffusion_pytorch_model.safetensors")
+        save_file(ema_handler.ema_state_dict_rank0, weight_path)
+        if "dtype" in config_dict:
+            del config_dict["dtype"]  # TODO
+        config_path = os.path.join(ema_checkpoint_path, "config.json")
+        # save dict as json
+        import json
+        with open(config_path, "w") as f:
+            json.dump(config_dict, f, indent=4)
+        #torch.save(ema_handler.ema_state_dict_rank0, os.path.join(ema_checkpoint_path, "ema_model.pt"))
+        main_print(f"--> EMA checkpoint saved at {ema_checkpoint_path}")
 
 class CLIP(torch.nn.Module):
     def __init__(self,is_pickscore=True,device="cuda", dtype=torch.float32):
@@ -282,7 +371,33 @@ def flux_step(
     sigma = sigmas[index]
     dsigma = sigmas[index + 1] - sigma
     prev_sample_mean = latents + dsigma * model_output
-    return prev_sample_mean
+
+    pred_original_sample = latents - sigma * model_output
+
+    delta_t = sigma - sigmas[index + 1]
+    std_dev_t = eta * math.sqrt(delta_t)
+
+    if sde_solver:
+        score_estimate = -(latents-pred_original_sample*(1 - sigma))/sigma**2
+        log_term = -0.5 * eta**2 * score_estimate
+        prev_sample_mean = prev_sample_mean + log_term * dsigma
+
+    if grpo and prev_sample is None:
+        prev_sample = prev_sample_mean + torch.randn_like(prev_sample_mean) * std_dev_t 
+        
+
+    if grpo:
+        # log prob of prev_sample given prev_sample_mean and std_dev_t
+        log_prob = ((
+            -((prev_sample.detach().to(torch.float32) - prev_sample_mean.to(torch.float32)) ** 2) / (2 * (std_dev_t**2))
+        )
+        - math.log(std_dev_t)- torch.log(torch.sqrt(2 * torch.as_tensor(math.pi))))
+
+        # mean along all but batch dimension
+        log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
+        return prev_sample, pred_original_sample, log_prob
+    else:
+        return prev_sample_mean,pred_original_sample
 
 
 
@@ -364,56 +479,60 @@ def run_sample_step(
         sigma_schedule,
         transformer,
         encoder_hidden_states, 
-        pooled_prompt_embeds, 
-        text_ids,
-        image_ids, 
-        guidance
+        prompt_attention_mask,
+        img_shapes,
+        txt_seq_lens,
+        grpo_sample,
     ):
-    for i in progress_bar: 
-        B = encoder_hidden_states.shape[0]
-        sigma = sigma_schedule[i]
-        timestep_value = int(sigma * 1000)
-
-        timesteps = torch.full([encoder_hidden_states.shape[0]], timestep_value, device=z.device, dtype=torch.long)
-        transformer.eval()
-        with torch.autocast("cuda", torch.bfloat16):
-            pred= transformer(
-                hidden_states=z,
-                encoder_hidden_states=encoder_hidden_states,
-                timestep=timesteps/1000,
-                guidance=torch.tensor(
-                    [guidance],
-                    device=z.device,
-                    dtype=torch.bfloat16
-                ),
-                txt_ids=text_ids.repeat(encoder_hidden_states.shape[1],1), # B, L
-                pooled_projections=pooled_prompt_embeds,
-                img_ids=image_ids,
-                joint_attention_kwargs=None,
-                return_dict=False,
-            )[0]
-        z= flux_step(pred, z.to(torch.float32), args.eta, sigmas=sigma_schedule, index=i, prev_sample=None, grpo=True, sde_solver=True)
-        z.to(torch.bfloat16)
-    return z
+    if grpo_sample:
+        all_latents = [z]
+        all_log_probs = []
+        for i in progress_bar:  # Add progress bar
+            B = encoder_hidden_states.shape[0]
+            sigma = sigma_schedule[i]
+            timestep_value = int(sigma * 1000)
+            timesteps = torch.full([encoder_hidden_states.shape[0]], timestep_value, device=z.device, dtype=torch.long)
+            transformer.eval()
+            with torch.autocast("cuda", torch.bfloat16):
+                pred= transformer(
+                    hidden_states=z,
+                    timestep=timesteps / 1000,
+                    guidance=None,
+                    encoder_hidden_states_mask=prompt_attention_mask,
+                    encoder_hidden_states=encoder_hidden_states,
+                    img_shapes=img_shapes,
+                    txt_seq_lens=txt_seq_lens,
+                    # img_ids=image_ids,
+                    attention_kwargs=None,
+                    return_dict=False,
+                )[0]
+            z, pred_original, log_prob = flux_step(pred, z.to(torch.float32), args.eta, sigmas=sigma_schedule, index=i, prev_sample=None, grpo=True, sde_solver=True)
+            z.to(torch.bfloat16)
+            all_latents.append(z)
+            all_log_probs.append(log_prob)
+        latents = pred_original
+        all_latents = torch.stack(all_latents, dim=1)  # (batch_size, num_steps + 1, 4, 64, 64)
+        all_log_probs = torch.stack(all_log_probs, dim=1)  # (batch_size, num_steps, 1)
+        return z
 
 def SRPO_train(
     args,
     device, 
     transformer,
     vae,
-    encoder_hidden_states, 
-    pooled_prompt_embeds, 
-    text_ids,
-    reward_model,
+    encoder_hidden_states,  # prompt_embed
+    prompt_attention_masks,  # prompt_attention_mask로 변경
     caption,
+    original_length,  # 추가
+    reward_model,
     mid_timestep,
     step,
     fp,
     visualization_step
 ):
     timestep_length = args.timestep_length
-    discount =  torch.linspace(args.discount_pos[0],args.discount_pos[1],timestep_length).to(device)
-    discount_inversion =  torch.linspace(args.discount_inv[0],args.discount_inv[1],timestep_length).to(device) 
+    discount = torch.linspace(args.discount_pos[0], args.discount_pos[1], timestep_length).to(device)
+    discount_inversion = torch.linspace(args.discount_inv[0], args.discount_inv[1], timestep_length).to(device) 
     w, h, t = args.w, args.h, args.t
     shift = args.shift
 
@@ -424,7 +543,7 @@ def SRPO_train(
         gradient_accumulation_steps = args.gradient_accumulation_steps 
     else:
         guidance = args.vis_guidence
-        gradient_accumulation_steps = 1 # useless for visualization
+        gradient_accumulation_steps = 1
         sample_steps = args.vis_sampling_step
         h = w = args.vis_size
   
@@ -441,82 +560,69 @@ def SRPO_train(
     batch_indices = torch.chunk(torch.arange(B), B // batch_size)
     
     input_latents = torch.randn(
-                (1, IN_CHANNELS, latent_h, latent_w),  #（c,t,h,w)
-                device=device,
-                dtype=torch.bfloat16,
-            )
+        (1, IN_CHANNELS, latent_h, latent_w),
+        device=device,
+        dtype=torch.bfloat16,
+    )
 
-    # Our method also support load image instead of online generation。
-    # First, find a image path corresponding to the caption
-    # Second, load the image tensor with vae encode to replace the input_lantents and latent_start
-    # Finally,  set the noise with randn_like(input_latents) and broadcast it to all ranks
-
-    # def load_image_tensor(path, size=(1024,1024)):
-        # image = Image.open(path).convert("RGB")
-        # if size:
-        #     image = image.resize(size, Image.LANCZOS)
-        # tf = transforms.Compose([
-        #     transforms.ToTensor()         # [0,1]
-        # ])
-        # image = tf(image).unsqueeze(0)   # [1, 3, H, W]
-        # return image
-    # image = load_image_tensor(image_path)
-    # image = image.to("cuda")
-    # with torch.autocast("cuda", dtype=torch.bfloat16):
-    #     image_norm = (image * 2.0 - 1.0)
-    #     posterior = vae.encode(image_norm)
-    #     latents = posterior.latent_dist.sample()
-    #     input_latents = ((latents - 0.1159) * 0.3611).to(device)
-
-
-    #### it is important to make all device generate with the same latent
+    # 모든 디바이스가 동일한 latent를 생성하도록 보장
     dist.broadcast(input_latents, src=0)
+    
     for index, batch_idx in enumerate(batch_indices):
-        batch_encoder_hidden_states = encoder_hidden_states[batch_idx]
-        batch_pooled_prompt_embeds = pooled_prompt_embeds[batch_idx]
-        batch_text_ids = text_ids[batch_idx]
+        batch_encoder_hidden_states = encoder_hidden_states[batch_idx][:,:original_length[batch_idx]]
+        batch_prompt_attention_mask = prompt_attention_masks[batch_idx][:,:original_length[batch_idx]]
         batch_caption = [caption[i] for i in batch_idx]
-        input_latents_new = pack_latents(input_latents, len(batch_idx), IN_CHANNELS, latent_h, latent_w)
-        image_ids = prepare_latent_image_ids(len(batch_idx), latent_h // 2, latent_w // 2, device, torch.bfloat16)
-
+        
+        if not args.init_same_noise:
+            input_latents = torch.randn(
+                    (len(batch_idx), 1, IN_CHANNELS, latent_h, latent_w),  #（c,t,h,w)
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+        packed_height = 2 * (int(h) // (8 * 2))
+        packed_width = 2 * (int(w) // (8 * 2))
+        input_latents_new = pack_latents(input_latents, len(batch_idx), 16, packed_height, packed_width)
+        txt_seq_lens =  batch_prompt_attention_mask.sum(dim=1).tolist()
+        img_shapes = [[(1, h // 8 // 2, w // 8// 2)]]
+        grpo_sample=True
         progress_bar = tqdm(range(0, sample_steps), desc="Sampling Progress")
+        
         # rollout one image
         with torch.no_grad():
             latent_start = run_sample_step(
                 args,
-                input_latents_new,
+                input_latents_new.clone(),
                 progress_bar,
                 sigma_schedule,
                 transformer,
                 batch_encoder_hidden_states,
-                batch_pooled_prompt_embeds,
-                batch_text_ids,
-                image_ids,
-                guidance
+                batch_prompt_attention_mask,
+                img_shapes,
+                txt_seq_lens,
+                # image_ids,
+                grpo_sample,
             )
-        if visualization_step and step<40: 
+            
+        if visualization_step and step < 40: 
             with torch.no_grad():
                 vae.enable_tiling()
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     latents = unpack_latents(latent_start, h, w, 8)
                     latents = (latents / 0.3611) + 0.1159
                     image = vae.decode(latents, return_dict=False)[0]
-                decoded_image = image_processor.postprocess(
-                        image)
+                decoded_image = image_processor.postprocess(image)
             try:
-                decoded_image[0].save(fp+f"/{step}_{dist.get_rank()}.png")
-                # pass
+                decoded_image[0].save(fp + f"/{step}_{dist.get_rank()}.png")
             except:
                 pass
             return 0
 
-        # add control word to the prompt to control reward prefenece
+        # add control word to the prompt
         pos_control = get_random_realism_adjective(step)
-        neg_control  =  get_random_cg_oily_adjective(step)
-        pos_caption = pos_control+'. '+batch_caption[0]
-        batch_caption[0] = neg_control+'. '+batch_caption[0]
+        neg_control = get_random_cg_oily_adjective(step)
+        pos_caption = pos_control + '. ' + batch_caption[0]
+        batch_caption[0] = neg_control + '. ' + batch_caption[0]
 
-    
         k = int((1 - args.groundtruth_ratio) * timestep_length) + 1
         noise = input_latents_new   
 
@@ -525,25 +631,26 @@ def SRPO_train(
         sigma_schedule = sd3_time_shift(shift, sigma_schedule)  
         timestep_select = mid_timestep
 
-        k = min(min(timestep_length-mid_timestep,k),mid_timestep)
+        k = min(min(timestep_length - mid_timestep, k), mid_timestep)
+        
         for i in reversed(range(gradient_accumulation_steps)):
-
             inversion = i % 2
 
-            #####Timestep for training########
+            # Timestep for training
             sigmas_l = torch.linspace(sigma_schedule[args.train_timestep[0]], sigma_schedule[args.train_timestep[1]], num_inference_steps).to(device)
-            # To make sure invesion and denoise branch train the same timestep
-            if inversion==0:
-                mid_timestep = max(timestep_select-k,1)
+            
+            if inversion == 0:
+                mid_timestep = max(timestep_select - k, 1)
             else:
                 mid_timestep = timestep_select
-            start = min(mid_timestep+k,num_inference_steps)
-            t_base = num_inference_steps-mid_timestep
-            t_start = num_inference_steps-start
+                
+            start = min(mid_timestep + k, num_inference_steps)
+            t_base = num_inference_steps - mid_timestep
+            t_start = num_inference_steps - start
 
-            ############Direct-Ailgn step1 inject noise###############
+            # Direct-Align step1: inject noise
             with torch.no_grad():
-                if  inversion ==0:
+                if inversion == 0:
                     sigmas = sigmas_l[t_base]
                     noisy = sigmas * noise + (1.0 - sigmas) * latent_start
                     sigmast = sigmas_l[t_start]
@@ -552,77 +659,62 @@ def SRPO_train(
                     noisy = sigmas * noise + (1.0 - sigmas) * latent_start
                     sigmast = sigmas_l[t_base]
                 gt_vector = sigmast * noise
+                
             latents = noisy.detach()
             transformer.train()
             latents = latents.requires_grad_(True)
+            # Direct-Align step2: inverse/denoise one step
+            with torch.autocast("cuda", torch.bfloat16):
+                sigma = sigmas_l[t_base if inversion == 0 else t_start]
+                timestep_value = int(sigma * 1000)
+                timesteps = torch.full([batch_encoder_hidden_states.shape[0]], timestep_value, device=latents.device, dtype=torch.long)
+                
+                # Transformer 호출 수정: attention_mask 사용
+                pred = transformer(
+                    hidden_states=latents,
+                    encoder_hidden_states=batch_encoder_hidden_states,
+                    encoder_hidden_states_mask=batch_prompt_attention_mask,  # attention_mask 추가
+                    timestep=timesteps/1000,
+                    img_shapes=img_shapes,
+                    guidance=None,
+                    txt_seq_lens=txt_seq_lens,
+                    return_dict=False,
+                )[0]
+                
+                if inversion == 0:
+                    dsigma = sigma - sigmas_l[t_start]
+                    latents = latents.to(torch.float32) - dsigma * pred
+                else:
+                    dsigma = sigmas_l[t_base] - sigma
+                    latents = latents.to(torch.float32) + dsigma * pred
 
-            ############Direct-Ailgn step2 inverse one step###############
-            if inversion ==0:
-                with torch.autocast("cuda", torch.bfloat16):
-                    sigma = sigmas_l[t_base]
-                    timestep_value = int(sigma * 1000)
-                    timesteps = torch.full([encoder_hidden_states.shape[0]], timestep_value, device=latent_start.device, dtype=torch.long)
-                    pred = transformer(
-                        hidden_states=latents,
-                        encoder_hidden_states=encoder_hidden_states,
-                        timestep=timesteps/1000,
-                        guidance=torch.tensor(
-                            [3.5],
-                            device=latents.device,
-                            dtype=torch.bfloat16
-                        ),
-                        txt_ids=text_ids.repeat(encoder_hidden_states.shape[1],1), # B, L
-                        pooled_projections=pooled_prompt_embeds,
-                        img_ids=image_ids.squeeze(0),
-                        joint_attention_kwargs=None,
-                        return_dict=False,
-                    )[0]
-                dsigma = sigma-sigmas_l[t_start]
-                latents = latents.to(torch.float32) - dsigma * pred
-
-            ############Direct-Ailgn step2 denoise one step###############
-            else:
-                with torch.autocast("cuda", torch.bfloat16):
-                    sigma = sigmas_l[t_start]
-                    timestep_value = int(sigma * 1000)
-                    timesteps = torch.full([encoder_hidden_states.shape[0]], timestep_value, device=latent_start.device, dtype=torch.long)
-                    pred = transformer(
-                        hidden_states=latents,
-                        encoder_hidden_states=encoder_hidden_states,
-                        timestep=timesteps/1000,
-                        guidance=torch.tensor(
-                            [3.5],
-                            device=latents.device,
-                            dtype=torch.bfloat16
-                        ),
-                        txt_ids=text_ids.repeat(encoder_hidden_states.shape[1],1), # B, L
-                        pooled_projections=pooled_prompt_embeds,
-                        img_ids=image_ids.squeeze(0),
-                        joint_attention_kwargs=None,
-                        return_dict=False,
-                    )[0]
-                dsigma = sigmas_l[t_base] - sigma
-                latents = latents.to(torch.float32) + dsigma * pred
-
-            ############Direct-Ailgn step3 recover image ###############
-            latents =(latents-gt_vector)/(1-sigmast)
+            # Direct-Align step3: recover image
+            latents = (latents - gt_vector) / (1 - sigmast)
             vae.enable_tiling()
+            
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                latents = unpack_latents(latents, h, w, 8)
+                unpacked_pred = unpack_latents(latents, h, w, 8)
+
+                if unpacked_pred.ndim == 4:
+                    latents = unpacked_pred.unsqueeze(2)
+                else:
+                    latents = unpacked_pred
+                
                 latents = (latents / 0.3611) + 0.1159
-                image = vae.decode(latents, return_dict=False)[0]
-                image = (image / 2 + 0.5).clamp(0,1)
+                image = vae.decode(latents, return_dict=False)[0][:, :, 0]
+                image = (image / 2 + 0.5).clamp(0, 1)
 
             with torch.amp.autocast('cuda'):
-                if  inversion ==1:
-                    outputs = (reward_model.SRP_cfg([pos_caption],batch_caption,image,discount[mid_timestep])) 
+                if inversion == 1:
+                    outputs = reward_model.SRP_cfg([pos_caption], batch_caption, image, discount[mid_timestep])
                 else:
-                    outputs = (reward_model.SRP_cfg(batch_caption,[pos_caption],image,discount_inversion[mid_timestep]))
+                    outputs = reward_model.SRP_cfg(batch_caption, [pos_caption], image, discount_inversion[mid_timestep])
 
             # Follow ReFL set a threshold
-            loss = F.relu(-outputs+0.7)/gradient_accumulation_steps
+            loss = F.relu(-outputs + 0.7) / gradient_accumulation_steps
             loss = loss.mean()
             loss.backward()
+            
     return loss
 
 
@@ -654,25 +746,25 @@ def train_one_step(
     optimizer.zero_grad()
     (
         encoder_hidden_states, 
-        pooled_prompt_embeds, 
-        text_ids,
+        prompt_attention_mask, 
         caption,
+        original_length,
     ) = next(loader)
     loss = SRPO_train(
-            args,
-            device, 
-            transformer,
-            vae,
-            encoder_hidden_states, 
-            pooled_prompt_embeds, 
-            text_ids,
-            reward_model,
-            caption,
-            mid_timestep,
-            step,
-            fp,
-            visualization_step
-        )
+        args,
+        device,
+        transformer,
+        vae,
+        encoder_hidden_states,
+        prompt_attention_mask,
+        caption,
+        original_length, 
+        reward_model,
+        mid_timestep,
+        step,
+        fp,
+        visualization_step
+    )
     if visualization_step:
        return 0,0
     grad_norm = transformer.clip_grad_norm_(max_grad_norm)
@@ -727,30 +819,40 @@ def main(args):
         )
     reward_model.eval()
     main_print(f"--> loading model from {args.pretrained_model_name_or_path}")
-        
-    transformer = FluxTransformer2DModel.from_pretrained(
+
+    from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformer2DModel, QwenImageTransformerBlock
+    transformer = QwenImageTransformer2DModel.from_pretrained(
             args.pretrained_model_name_or_path,
             subfolder="transformer",
             torch_dtype = torch.float32
     )
+
+    state_dict = load_state_dict(args.safetensors_path)
+    transformer.load_state_dict(state_dict)
     
-    fsdp_kwargs, no_split_modules = get_dit_fsdp_kwargs(
-        transformer,
-        args.fsdp_sharding_startegy,
-        False,
-        args.use_cpu_offload,
-        args.master_weight_type,
+    
+    fsdp_config = FSDPConfig(
+        sharding_strategy="FULL_SHARD",
+        backward_prefetch="BACKWARD_PRE",
+        cpu_offload=False,  
+        num_replicate=1,
+        num_shard=world_size,
+        mixed_precision_dtype=torch.bfloat16,
+        use_device_mesh=False, 
     )
     
-    transformer = FSDP(transformer, **fsdp_kwargs,)
+    transformer = fsdp_wrapper(transformer, fsdp_config, )
 
-    if args.gradient_checkpointing:
-        apply_fsdp_checkpointing(
-            transformer, no_split_modules, args.selective_checkpointing
+    ema_handler = None
+    if args.use_ema:
+        ema_handler = FSDP_EMA(transformer, args.ema_decay, rank)
+
+    apply_fsdp_checkpointing(
+            transformer, (QwenImageTransformerBlock), args.selective_checkpointing
         )
-    
-
-    vae = AutoencoderKL.from_pretrained(
+    print("Load Transformers block")
+    from diffusers.models.autoencoders import AutoencoderKLQwenImage
+    vae = AutoencoderKLQwenImage.from_pretrained(
         args.pretrained_model_name_or_path,
         subfolder="vae",
         torch_dtype = torch.bfloat16,
@@ -771,14 +873,14 @@ def main(args):
     reward_model.eval()
     params_to_optimize = list(transformer.parameters()) + list(reward_model.parameters())
     params_to_optimize = list(filter(lambda p: p.requires_grad, params_to_optimize))
-    optimizer = torch.optim.AdamW(
-        params_to_optimize,
-        lr=args.learning_rate,
-        betas=(0.9, 0.999),
-        weight_decay=args.weight_decay,
-        eps=1e-8,
-    )
-
+    # optimizer = torch.optim.AdamW(
+    #     params_to_optimize,
+    #     lr=args.learning_rate,
+    #     betas=(0.9, 0.999),
+    #     weight_decay=args.weight_decay,
+    #     eps=1e-8,
+    # )
+    optimizer = bnb.optim.Adam8bit(params_to_optimize, lr=args.learning_rate, weight_decay=args.weight_decay)
     init_steps = 0
     main_print(f"optimizer: {optimizer}")
 
@@ -797,7 +899,6 @@ def main(args):
             train_dataset, rank=rank, num_replicas=world_size, shuffle=False, seed=args.sampler_seed
         )
     
-
     train_dataloader = DataLoader(
         train_dataset,
         sampler=sampler,
@@ -828,7 +929,7 @@ def main(args):
     )
     # print dtype
     main_print(f"  Master weight dtype: {transformer.parameters().__next__().dtype}")
-
+    
     if args.resume_from_checkpoint:
         assert NotImplementedError("resume_from_checkpoint is not supported now.")
     dir_path = './images'
@@ -1198,7 +1299,22 @@ if __name__ == "__main__":
         default='HPS',
         help='rm'
     )
-
+    parser.add_argument(
+        "--use_ema", 
+        action="store_true", 
+        help="Enable Exponential Moving Average of model weights."
+    )
+    parser.add_argument(
+        "--safetensors_path",
+        default="/workspace/SRPO/qwen_image_toonstyle_lr_1e-5_cosine_annealing_gradient_accumulation_16_weight_decay_0.05_step-110000.safetensors",
+        help="load safetensors"
+    )
+    parser.add_argument(
+        "--init_same_noise",
+        action="store_true",
+        default=False,
+        help="whether use the same noise within each prompt",
+    )
 
     args = parser.parse_args()
     main(args)

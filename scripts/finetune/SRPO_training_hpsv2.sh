@@ -3,7 +3,7 @@ NNODES=$HOST_NUM
 NPROC_PER_NODE=$HOST_GPU_NUM
 NODE_RANK=$INDEX
 DATA_NUM_WORKERS=4
-MODEL_TYPE="FLUX"
+MODEL_TYPE="QWENIMAGE"
 SP_SIZE=1
 
 mkdir images
@@ -15,8 +15,8 @@ torchrun --nnodes $NNODES --nproc_per_node $NPROC_PER_NODE \
     --rdzv_id 456 \
      fastvideo/SRPO.py \
     --seed 42 \
-    --pretrained_model_name_or_path ./data/flux \
-    --vae_model_path ./data/flux \
+    --pretrained_model_name_or_path ./data/qwenimage \
+    --vae_model_path ./data/qwenimage \
     --cache_dir data/.cache \
     --data_json_path  data/rl_embeddings/videos2caption2.json \
     --gradient_checkpointing \
