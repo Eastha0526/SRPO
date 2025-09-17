@@ -1,4 +1,13 @@
-#This code file is from [https://github.com/hao-ai-lab/FastVideo], which is licensed under Apache License 2.0.
+# Copyright (c) [2025] [FastVideo Team]
+# Copyright (c) [2025] [ByteDance Ltd. and/or its affiliates.]
+# SPDX-License-Identifier: [Apache License 2.0] 
+#
+# This file has been modified by [ByteDance Ltd. and/or its affiliates.] in 2025.
+#
+# Original file was released under [Apache License 2.0], with the full license text
+# available at [https://github.com/hao-ai-lab/FastVideo/blob/main/LICENSE].
+#
+# This modified file is released under the same license.
 
 from typing import Any, Tuple
 
@@ -249,53 +258,56 @@ def all_gather(input_: torch.Tensor, dim: int = 1):
     """
     return _AllGather.apply(input_, dim)
 
-
 def prepare_sequence_parallel_data(
-    encoder_hidden_states, encoder_attention_mask, caption
+    encoder_hidden_states, prompt_attention_mask, caption, original_length
 ):
     if nccl_info.sp_size == 1:
         return (
             encoder_hidden_states,
-            encoder_attention_mask,
+            prompt_attention_mask,
             caption,
+            original_length,
         )
-
+    
     def prepare(
-        encoder_hidden_states, encoder_attention_mask, caption
+        encoder_hidden_states, prompt_attention_mask, caption, original_length
     ):
-        #hidden_states = all_to_all(hidden_states, scatter_dim=2, gather_dim=0)
+        # encoder_hidden_states와 prompt_attention_mask에 대해 all_to_all 수행
         encoder_hidden_states = all_to_all(
             encoder_hidden_states, scatter_dim=1, gather_dim=0
         )
-        #attention_mask = all_to_all(attention_mask, scatter_dim=1, gather_dim=0)
-        encoder_attention_mask = all_to_all(
-            encoder_attention_mask, scatter_dim=1, gather_dim=0
+        prompt_attention_mask = all_to_all(
+            prompt_attention_mask, scatter_dim=1, gather_dim=0
         )
+        
+        # caption과 original_length는 리스트이므로 병렬 처리
+        # 모든 rank에서 동일한 caption과 original_length를 가지도록 broadcast
+        caption_repeated = caption * nccl_info.sp_size
+        original_length_repeated = original_length * nccl_info.sp_size
+        
         return (
             encoder_hidden_states,
-            encoder_attention_mask,
-            caption
+            prompt_attention_mask,
+            caption_repeated,
+            original_length_repeated,
         )
-
+    
     sp_size = nccl_info.sp_size
-    #frame = hidden_states.shape[2]
-    #assert frame % sp_size == 0, "frame should be a multiple of sp_size"
-
+    
+    # prepare 함수 호출 - repeat 패턴 조정
     (
-        #hidden_states,
         encoder_hidden_states,
-        #attention_mask,
-        encoder_attention_mask,
+        prompt_attention_mask,
         caption,
+        original_length,
     ) = prepare(
-        #hidden_states,
-        encoder_hidden_states.repeat(1, sp_size, 1),
-        #attention_mask.repeat(1, sp_size, 1, 1),
-        encoder_attention_mask.repeat(1, sp_size),
+        encoder_hidden_states.repeat(1, sp_size, 1),  # [B, L*sp_size, D]
+        prompt_attention_mask.repeat(1, sp_size),      # [B, L*sp_size]
         caption,
+        original_length,
     )
-
-    return encoder_hidden_states, encoder_attention_mask, caption
+    
+    return encoder_hidden_states, prompt_attention_mask, caption, original_length
 
 
 def sp_parallel_dataloader_wrapper(
@@ -303,33 +315,28 @@ def sp_parallel_dataloader_wrapper(
 ):
     while True:
         for data_item in dataloader:
-            cond, cond_mask, caption = data_item
-            #latents = latents.to(device)
-            cond = cond.to(device)
-            #attn_mask = attn_mask.to(device)
-            cond_mask = cond_mask.to(device)
-            #frame = latents.shape[2]
+            encoder_hidden_states, prompt_attention_mask, caption, original_length = data_item
+            
+            encoder_hidden_states = encoder_hidden_states.to(device)
+            prompt_attention_mask = prompt_attention_mask.to(device)
+            
             frame = 19
             if frame == 1:
-                yield cond, cond_mask, caption
+                yield encoder_hidden_states, prompt_attention_mask, caption, original_length
             else:
-                cond, cond_mask, caption = prepare_sequence_parallel_data(
-                    cond, cond_mask, caption
+                encoder_hidden_states, prompt_attention_mask, caption, original_length = prepare_sequence_parallel_data(
+                    encoder_hidden_states, prompt_attention_mask, caption, original_length
                 )
                 assert (
                     train_batch_size * sp_size >= train_sp_batch_size
                 ), "train_batch_size * sp_size should be greater than train_sp_batch_size"
+                
                 for iter in range(train_batch_size * sp_size // train_sp_batch_size):
                     st_idx = iter * train_sp_batch_size
                     ed_idx = (iter + 1) * train_sp_batch_size
-                    encoder_hidden_states = cond[st_idx:ed_idx]
-                    #attention_mask = attn_mask[st_idx:ed_idx]
-                    encoder_attention_mask = cond_mask[st_idx:ed_idx]
                     yield (
-                        #latents[st_idx:ed_idx],
-                        encoder_hidden_states,
-                        #attention_mask,
-                        encoder_attention_mask,
-                        caption
+                        encoder_hidden_states[st_idx:ed_idx],
+                        prompt_attention_mask[st_idx:ed_idx],
+                        caption[st_idx:ed_idx] if isinstance(caption, list) else caption,
+                        original_length[st_idx:ed_idx] if isinstance(original_length, list) else original_length,
                     )
-
